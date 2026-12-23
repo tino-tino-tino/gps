@@ -178,7 +178,7 @@ dialog h3{font-size:14px;font-weight:700;color:var(--soft);margin:22px 0 10px;pa
    Attention : toute personne qui ouvre cette page peut alors lire la clé. */
 const CLE_TOMTOM = '';
 
-const VERSION=2026122305;
+const VERSION=2026122306;
 const $=id=>document.getElementById(id);
 const store={get:k=>{try{return localStorage.getItem(k)||''}catch{return''}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch{}}};
 let key=store.get('tomtom')||CLE_TOMTOM.trim(), via=null, color=store.get('couleur')||'#1557d6', from=null, to=null, pos=null, routes={}, mode=store.get('mode')||'toll', nav=null, voice=store.get('voix')!=='non', planId=0;
@@ -325,8 +325,9 @@ function parseTomTom(j){
       steps:r.guidance.instructions.map(i=>({info:i.instructionType==='DIRECTION_INFO',off:/EXIT/.test(i.maneuver),num:i.exitNumber,to:i.signpostText,d:cum[Math.min(i.pointIndex,cum.length-1)],t:i.travelTimeInSeconds,text:i.message||'Continuez',dir:/^(TAKE_EXIT|ENTER_)/.test(i.maneuver)?(i.turnAngleInDecimalDegrees<0?-45:45):tomDir(i.maneuver||''),turn:/ROUNDABOUT_BACK/.test(i.maneuver)?180:i.turnAngleInDecimalDegrees,exit:i.roundaboutExitNumber,left:i.drivingSide==='LEFT'}))});
   });
 }
-async function tomtom(a,b,tolls,h){
-  const q=new URLSearchParams({key,routeType:'fastest',traffic:'true',travelMode:'car',instructionsType:'text',language:'fr-FR',sectionType:'tollRoad'});
+let ignoreClosed=false; // choix de l'utilisateur : passer quand même par une route signalée fermée
+async function tomtom(a,b,tolls,h,open=ignoreClosed){
+  const q=new URLSearchParams({key,routeType:'fastest',traffic:String(!open),travelMode:'car',instructionsType:'text',language:'fr-FR',sectionType:'tollRoad'});
   for(const x of ['traffic','speedLimit','lanes'])q.append('sectionType',x);if(!via)q.set('maxAlternatives','2');
   if(!tolls)q.set('avoid','tollRoads');if(h!=null)q.set('vehicleHeading',Math.round(h)%360);
   return parseTomTom(await getJSON(`https://api.tomtom.com/routing/1/calculateRoute/${[a,via?.c,b].filter(Boolean).map(c=>c[1]+','+c[0]).join(':')}/json?${q}`));
@@ -360,21 +361,61 @@ function showOptions(){
 }
 function fit(){const r=routes[mode];if(!r)return;const b=new maplibregl.LngLatBounds();r.coords.forEach(c=>b.extend(c));const wide=innerWidth>800;map.stop();map.setPadding({top:0,left:0,right:0,bottom:0});map.fitBounds(b,{padding:wide?{left:430,top:60,right:60,bottom:60}:{left:40,right:40,bottom:40,top:Math.min($('plan').offsetHeight+30,innerHeight*.6)},pitch:0,bearing:0})}
 
+// TomTom ne trouve rien quand la route est fermée (cols en hiver). On cherche alors jusqu'où on peut aller.
+let closed=null,goal=null;
+async function findClosure(a){
+  const full=fastest(await tomtom(a,to,true,null,true)),L=full.cum.at(-1); // trajet si tout était ouvert
+  // essais légers (résumé seul), trois à la fois : la limite TomTom est de 5 par seconde
+  const reach=async back=>{
+    const c=pointAt(full,Math.max(1,L-back)).pt;
+    try{await getJSON(`https://api.tomtom.com/routing/1/calculateRoute/${a[1]},${a[0]}:${c[1]},${c[0]}/json?`+new URLSearchParams({key,traffic:'true',travelMode:'car',routeRepresentation:'summaryOnly'}));return true}
+    catch(e){if(e.status===400)return false;throw e}
+  };
+  let bad=0,good=0,backs=[1500,6000,20000];
+  for(let k=0;k<5;k++){
+    backs=backs.filter(b=>b<L-200);if(!backs.length)break;
+    const ok=await Promise.all(backs.map(reach)),f=ok.indexOf(true);
+    if(f>=0){good=backs[f];if(f)bad=backs[f-1]}else bad=backs.at(-1);
+    if(good&&good-bad<250)break;
+    backs=good?[1,2,3].map(x=>bad+(good-bad)*x/4):[2,4,8].map(x=>bad*x);
+  }
+  if(!good)return null;
+  const end=pointAt(full,L-good).pt,both=Promise.allSettled([tomtom(a,end,true),tomtom(a,end,false)]);
+  let until='';
+  try{
+    const [x,y]=end,k=.06,j=await getJSON('https://api.tomtom.com/traffic/services/5/incidentDetails?'+new URLSearchParams({key,bbox:[x-k,y-k,x+k,y+k].map(v=>v.toFixed(4)).join(','),language:'fr-FR',timeValidityFilter:'present',fields:'{incidents{type,geometry{type,coordinates},properties{iconCategory,endTime}}}'}));
+    const ends=j.incidents.filter(i=>i.properties.iconCategory===8&&i.properties.endTime&&i.geometry.type==='LineString'&&i.geometry.coordinates.some(c=>{const q=snap(full,c);return q.off<20&&q.d>L-good-300})).map(i=>i.properties.endTime).sort();
+    if(ends.length)until=new Date(ends.at(-1)).toLocaleDateString('fr-FR',{day:'numeric',month:'long',year:'numeric'});
+  }catch{}
+  const [T,F]=(await both).map(x=>x.value||[]);if(!T.length&&!F.length)return null;
+  return{c:end,back:good,until,T,F};
+}
+function showClosed(){
+  const m=$('msg'),b=document.createElement('button');m.hidden=false;
+  if(ignoreClosed){m.textContent='Attention : ce trajet passe par une route signalée fermée.';b.textContent='Éviter la route fermée';b.onclick=()=>{ignoreClosed=false;plan()}}
+  else{m.textContent='Route fermée '+fD(closed.back)+' avant l’arrivée'+(closed.until?', jusqu’au '+closed.until+' environ':'')+'. Le trajet s’arrête là où on peut encore aller.';b.textContent='Ignorer la fermeture';b.onclick=()=>{ignoreClosed=true;plan()}}
+  b.type='button';b.style.cssText='display:block;margin-top:8px;color:var(--ink)';m.append(b);
+}
 async function plan(){
-  if(!to)return;const id=++planId;routes={};showOptions();msg('Calcul du trajet le plus rapide…');
+  if(!to)return;const id=++planId;closed=null;goal=to;routes={};showOptions();msg('Calcul du trajet le plus rapide…');
   try{
     if(!from)await locate();
     if(id!==planId)return;
     const a=from||pos.c;
     const res=await Promise.allSettled([compute(a,to,true),compute(a,to,false)]);
     if(id!==planId)return;
-    const T=res[0].value||[],F=res[1].value||[];
-    if(!T.length&&!F.length)throw res[0].reason;
+    let T=res[0].value||[],F=res[1].value||[];
+    if(!T.length&&!F.length){
+      if(!key||via||ignoreClosed||res[0].reason?.status!==400)throw res[0].reason;
+      msg('Une route semble fermée. Je cherche jusqu’où on peut aller…');
+      const x=await findClosure(a);if(id!==planId)return;if(!x)throw res[0].reason;
+      closed=x;goal=x.c;T=x.T;F=x.F;
+    }
     const free=[...T,...F].filter(r=>!r.toll);
     routes.toll=fastest([...T,...F]);
     if(free.length||F.length)routes.free=fastest(free.length?free:F);
     if(!routes[mode])mode='toll';
-    msg('');showOptions();fit();
+    msg('');if(closed||ignoreClosed)showClosed();showOptions();fit();
   }catch(e){if(id===planId)msg(e.geo||why(e))}
 }
 async function locate(){
@@ -420,10 +461,19 @@ async function osmPlaces(q,c){
   return j.features.map(f=>{const p=f.properties,street=[p.housenumber,p.street].filter(Boolean).join(' '),name=p.name||street||p.city||'Lieu';
     return{name,sub:[...new Set([street,p.postcode,p.city||p.county,p.country])].filter(x=>x&&x!==name).join(', '),c:f.geometry.coordinates}});
 }
+// « Marennes 69 » : une commune suivie de son département
+async function town(q){
+  const m=q.match(/^([^\d]{2,}?)[\s,(]+(\d{2,3}|2[ab])\)?$/i);if(!m)return[];
+  const l=await getJSON('https://geo.api.gouv.fr/communes?'+new URLSearchParams({nom:m[1],codeDepartement:m[2].toUpperCase(),fields:'nom,centre,codesPostaux,departement',boost:'population',limit:3}),{},0).catch(()=>[]);
+  const w=plain(m[1]).join(' ');
+  return l.filter(x=>plain(x.nom).join(' ').startsWith(w)).map(x=>({name:x.nom,sub:[x.codesPostaux[0],x.departement.nom].filter(Boolean).join(', '),c:x.centre.coordinates}));
+}
 async function places(q,c){
   await keyReady;
-  if(key)try{const l=await tomPlaces(q,c);if(l.length)return l}catch{}
-  return osmPlaces(q,c);
+  q=q.replace(/[’‘]/g,"'");
+  const T=town(q);
+  if(key)try{const l=[...await T,...await tomPlaces(q,c)];if(l.length)return l}catch{}
+  return[...await T,...await osmPlaces(q,c)];
 }
 function search(inp,set){
   inp.addEventListener('input',()=>{
@@ -443,7 +493,7 @@ function search(inp,set){
   inp.addEventListener('keydown',e=>{if(e.key==='Enter')$('sugg').querySelector('button')?.click()});
 }
 search($('from'),c=>{from=c});
-search($('to'),c=>{to=c;toPlace=null;c?dest.setLngLat(c).addTo(map):dest.remove();showHome()});
+search($('to'),c=>{to=c;ignoreClosed=false;toPlace=null;c?dest.setLngLat(c).addTo(map):dest.remove();showHome()});
 $('from').addEventListener('change',()=>{if(!$('from').value.trim()){from=null;plan()}});
 
 /* ---------- Adresses enregistrées (gardées sur cet appareil) ---------- */
@@ -458,7 +508,7 @@ const icon=k=>`<svg viewBox="0 0 24 24" aria-hidden="true">${SVG[k]}</svg>`;
 function entry(cls,k,title,sub,fn){const b=document.createElement('button'),t=document.createElement('b'),u=document.createElement('small');b.type='button';b.className=cls;b.innerHTML=icon(k);t.textContent=title;u.textContent=sub;b.append(t,u);b.onclick=fn;return b}
 function goTo(p){
   ++searchId;clearTimeout(timer);$('sugg').hidden=true;$('to').value=p.label||p.name;$('to').blur();
-  to=p.c;toPlace={name:p.name,sub:p.sub||'',c:p.c};dest.setLngLat(to).addTo(map);
+  ignoreClosed=false;to=p.c;toPlace={name:p.name,sub:p.sub||'',c:p.c};dest.setLngLat(to).addTo(map);
   if(wanted){book[wanted]=toPlace;wanted=null}
   else if(!known(toPlace))book.recents=[toPlace,...book.recents.filter(x=>!same(x,toPlace))].slice(0,8);
   saveBook();plan();
@@ -687,7 +737,7 @@ function onFix(p){
   if(!n.shown){n.shown=lost?p.c:s.pt;me.setLngLat(n.shown).addTo(map)}
   showSpeed(p.v);
   const left=r.cum.at(-1)-n.d;
-  if(!lost&&left<30){arrow('end');$('dist').textContent='Arrivée';$('text').textContent='Tu es à destination';$('eta').textContent='Arrivé';$('info').replaceChildren();say('Vous êtes arrivé à destination.');clearInterval(n.timer);if(n.watch!=null)navigator.geolocation.clearWatch(n.watch);drawTurn(null);$('sign').hidden=$('zone').hidden=$('lanes').hidden=$('exitn').hidden=true;n.done=true;return}
+  if(!lost&&left<30){arrow('end');$('dist').textContent='Arrivée';$('text').textContent=closed?'La route est fermée après ce point':'Tu es à destination';$('eta').textContent='Arrivé';$('info').replaceChildren();say(closed?'Vous êtes au bout du trajet. La route est fermée après ce point.':'Vous êtes arrivé à destination.');clearInterval(n.timer);if(n.watch!=null)navigator.geolocation.clearWatch(n.watch);drawTurn(null);$('sign').hidden=$('zone').hidden=$('lanes').hidden=$('exitn').hidden=true;n.done=true;return}
   const rem=Math.max(0,r.dur-timeAt(r,n.d));
   showBar(rem,n.d);
   if(lost){$('text').textContent='Recalcul en cours…';$('limit').hidden=$('zone').hidden=$('lanes').hidden=$('exitn').hidden=true}
@@ -713,7 +763,7 @@ async function again(p,lost){
   const n=nav;if(n.busy){n.redo=true;return}
   n.busy=true;n.last=Date.now();
   try{
-    let l=await compute(p.c,to,mode==='toll',(p.v||0)>3&&p.h!=null&&!Number.isNaN(p.h)?p.h:null);
+    let l=await compute(p.c,goal||to,mode==='toll',(p.v||0)>3&&p.h!=null&&!Number.isNaN(p.h)?p.h:null);
     if(mode==='free'&&l.some(r=>!r.toll))l=l.filter(r=>!r.toll);
     const r=fastest(l);if(nav!==n)return;
     const changed=!lost&&[.1,.25,.5,.75].some(f=>snap(n.r,pointAt(r,r.cum.at(-1)*f).pt).off>150);
